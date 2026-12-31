@@ -268,4 +268,58 @@ describe("routeChat regression guards", () => {
     const failedState = JSON.parse(kv.store.get("state:groq#0")!) as { failures: number };
     expect(failedState.failures).toBe(1);
   });
+
+  it("records a failure and fails over when an upstream 200 body is null or an error object", async () => {
+    const kv = makeKv();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response("null", { status: 200, headers: { "content-type": "application/json" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "soft failure" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "chatcmpl-ok",
+            object: "chat.completion",
+            created: 1,
+            model: "llama-3.1-8b-instant",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await app.request(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret",
+        },
+        body: JSON.stringify({
+          model: "llama-3.1-8b-instant",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      },
+      {
+        ROUTER_ADMIN_TOKEN: "secret",
+        GROQ_API_KEY: "g1,g2,g3",
+        PAGLA_TELEMETRY_KV: kv as unknown as KVNamespace,
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect((JSON.parse(kv.store.get("state:groq#0")!) as { failures: number }).failures).toBe(1);
+    expect((JSON.parse(kv.store.get("state:groq#1")!) as { failures: number }).failures).toBe(1);
+  });
 });

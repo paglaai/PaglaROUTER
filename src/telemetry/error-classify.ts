@@ -56,8 +56,13 @@ export function classifyProviderError(provider: string, status: number, body: st
       low.includes("api key not valid") ||
       low.includes("api key expired") ||
       low.includes("api key revoked") ||
+      low.includes("api key disabled") ||
       low.includes("invalid authentication") ||
-      low.includes("invalid token")
+      low.includes("authentication failed") ||
+      low.includes("invalid credentials") ||
+      low.includes("invalid token") ||
+      low.includes("token expired") ||
+      low.includes("token revoked")
     ) {
       return "invalid_key";
     }

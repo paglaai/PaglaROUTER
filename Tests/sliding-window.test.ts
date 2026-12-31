@@ -223,6 +223,18 @@ describe("recordFailure / resetCircuit", () => {
     expect(state.S).toBe(1);
     expect(state.H).toBe(1);
   });
+
+  it("recovers legacy tripped circuits with no cooldownUntil or quarantinedUntil after backoff", async () => {
+    const kv = makeKv() as unknown as KVNamespace;
+    const acc = account("legacy-nocooldown#0");
+    kv.store.set(
+      "state:legacy-nocooldown#0",
+      JSON.stringify({ H: 1, S: 0, failures: 4, quarantinedUntil: 0, lastFailureAt: Date.now() - 61_000 }),
+    );
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.S).toBe(1);
+    expect(state.H).toBe(1);
+  });
 });
 
 describe("in-flight counters", () => {

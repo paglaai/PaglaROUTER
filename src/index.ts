@@ -145,19 +145,36 @@ async function routeChat(c: AppContext, request: ChatRequest): Promise<Response>
         return sseResponse(upstream);
       }
 
-      let body: ChatResponse;
+      let rawJson: unknown;
       try {
-        body = (await upstream.json()) as ChatResponse;
+        rawJson = await upstream.json();
       } catch {
         lastError = { status: 502, body: "Invalid JSON response from upstream", account: account.accountId };
         await recordFailure(kv, account);
         continue;
       }
+      const openAICompat = isOpenAICompatible(account.provider);
+      const validPayload =
+        rawJson !== null &&
+        typeof rawJson === "object" &&
+        !Array.isArray(rawJson) &&
+        !("error" in rawJson) &&
+        Array.isArray(
+          openAICompat
+            ? (rawJson as { choices?: unknown }).choices
+            : (rawJson as { candidates?: unknown }).candidates,
+        );
+      if (!validPayload) {
+        lastError = { status: 502, body: "Invalid response payload from upstream", account: account.accountId };
+        await recordFailure(kv, account);
+        continue;
+      }
+      const body = rawJson as ChatResponse;
       const usage = usageFromBody(body as { usage?: ChatResponse["usage"] });
       await commitUsage(kv, account, promptTokens, usage.completionTokens || estimateCompletion(body));
       await resetCircuit(kv, account);
 
-      if (isOpenAICompatible(account.provider)) {
+      if (openAICompat) {
         return Response.json(body, { status: 200 });
       }
       const converted = geminiResponseToChat(body, account.model);

@@ -57,6 +57,9 @@ describe("classifyProviderError", () => {
     expect(
       classifyProviderError("qwen", 400, JSON.stringify({ error: { code: "unauthorized_client" } })),
     ).toBe("invalid_key");
+    expect(classifyProviderError("groq", 400, "Invalid credentials")).toBe("invalid_key");
+    expect(classifyProviderError("mistral", 400, "Authentication failed")).toBe("invalid_key");
+    expect(classifyProviderError("kimi", 400, "Token expired")).toBe("invalid_key");
   });
 
   it("does not classify ordinary 400 parameter errors as invalid_key", () => {

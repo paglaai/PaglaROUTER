@@ -183,7 +183,10 @@ export async function evaluateAccount(
 
   // The pending request must fit, or it's a zero-weight candidate.
   const fitsTpm = tpmRemaining >= tokenEstimate;
-  const cooldownElapsed = health.S === 0 && health.cooldownUntil > 0 && now >= health.cooldownUntil;
+  const cooldownElapsed =
+    health.S === 0 &&
+    ((health.cooldownUntil > 0 && now >= health.cooldownUntil) ||
+      (health.cooldownUntil === 0 && health.failures > 3 && now - health.lastFailureAt >= MINUTE_MS));
   const H = now < health.quarantinedUntil ? 0 : health.H;
   const S = cooldownElapsed ? 1 : health.failures > 3 ? 0 : health.S;
 
