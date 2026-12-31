@@ -212,13 +212,21 @@ export function resolveRoutes(request: ChatRequest, env: Env): Account[] {
   const accounts = buildAccounts(env);
   if (accounts.length === 0) return [];
 
-  const routes = MODEL_ROUTES[request.model] ?? [];
+  const routes = Object.hasOwn(MODEL_ROUTES, request.model) ? MODEL_ROUTES[request.model] : [];
   const matched: Account[] = [];
-  const byKey = new Map(accounts.map((a) => [`${a.provider}:${a.model}`, a]));
+  const byProvider = new Map<string, Account[]>();
+  for (const acc of accounts) {
+    const list = byProvider.get(acc.provider);
+    if (list) list.push(acc);
+    else byProvider.set(acc.provider, [acc]);
+  }
 
   for (const r of routes) {
-    const acc = byKey.get(`${r.provider}:${r.model}`);
-    if (acc) matched.push({ ...acc, model: r.model, priority: r.priority });
+    const list = byProvider.get(r.provider);
+    if (!list) continue;
+    for (const acc of list) {
+      matched.push({ ...acc, model: r.model, priority: r.priority });
+    }
   }
   if (matched.length > 0) return matched;
 

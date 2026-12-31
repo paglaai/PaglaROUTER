@@ -22,6 +22,9 @@ export type ProviderErrorKind =
   | "server"
   | "other";
 
+const STANDARD_KEY_RE =
+  /\bstandard(?:[\s-]+[\w-]+){0,3}[\s-]+keys?\b|\bkeys?(?:[\s-]+[\w-]+){0,3}[\s-]+standard\b/;
+
 export function classifyProviderError(provider: string, status: number, body: string): ProviderErrorKind {
   if (status === 429) return "rate_limit";
   if (status >= 500) return "server";
@@ -30,20 +33,34 @@ export function classifyProviderError(provider: string, status: number, body: st
 
   const low = body.toLowerCase();
   if (status === 400 && provider === "gemini") {
-    if (low.includes("api key not valid")) return "invalid_key";
+    if (low.includes("api key not valid") || low.includes("invalid api key")) return "invalid_key";
     if (
-      low.includes("standard") ||
+      STANDARD_KEY_RE.test(low) ||
       low.includes("unrestricted") ||
       low.includes("key_type") ||
+      low.includes("key type") ||
       low.includes("auth key") ||
-      low.includes("apikey type")
+      low.includes("apikey type") ||
+      low.includes("api key type")
     ) {
       return "key_type_unsupported";
     }
     return "other";
   }
   if (status === 400) {
-    if (low.includes("invalid") || low.includes("unauthorized")) return "invalid_key";
+    if (
+      low.includes("unauthorized") ||
+      low.includes("invalid api key") ||
+      low.includes("invalid_api_key") ||
+      low.includes("incorrect api key") ||
+      low.includes("api key not valid") ||
+      low.includes("api key expired") ||
+      low.includes("api key revoked") ||
+      low.includes("invalid authentication") ||
+      low.includes("invalid token")
+    ) {
+      return "invalid_key";
+    }
     return "other";
   }
   return "other";

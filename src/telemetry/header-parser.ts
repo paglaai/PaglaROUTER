@@ -47,7 +47,6 @@ export function parseRateLimit(headers: Headers): RateInfo {
   const tpmRemaining = firstNumber(headers, [
     "x-ratelimit-remaining-tokens",
     "ratelimit-remaining-tokens",
-    "ratelimit-remaining-tokens",
   ]);
   const rpdRemaining = firstNumber(headers, [
     "x-ratelimit-remaining-daily",

@@ -19,7 +19,7 @@ wizard (`paglaai_onboard.py`). Change both when the taxonomy changes.
 | `key_type_unsupported` | Gemini `400` "standard"/"unrestricted" key | Lockout (key can never work) |
 | `permission` | `403` | Lockout |
 | `quota` | Reserved for explicit quota-exhaustion bodies | — |
-| `other` | Anything else | Requeue conservatively |
+| `other` | Anything else | Stop on `400` (`invalid_request_error`); requeue on other statuses |
 
 ## Status → kind
 
@@ -29,7 +29,7 @@ wizard (`paglaai_onboard.py`). Change both when the taxonomy changes.
 401            -> invalid_key
 403            -> permission
 400 (gemini)   -> invalid_key | key_type_unsupported | other
-400 (generic)  -> invalid_key (body mentions invalid/unauthorized) | other
+400 (generic)  -> invalid_key (key/auth phrases or unauthorized) | other
 ```
 
 ## Gemini key types

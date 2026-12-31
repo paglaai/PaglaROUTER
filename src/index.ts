@@ -103,7 +103,12 @@ async function routeChat(c: AppContext, request: ChatRequest): Promise<Response>
     const weight = computeWeight(account, state, request);
     if (weight > 0) evaluated.push({ account, weight });
   }
-  evaluated.sort((a, b) => b.weight - a.weight || a.account.provider.localeCompare(b.account.provider));
+  evaluated.sort(
+    (a, b) =>
+      b.weight - a.weight ||
+      a.account.priority - b.account.priority ||
+      a.account.provider.localeCompare(b.account.provider),
+  );
 
   if (evaluated.length === 0) {
     return errorJson(
@@ -134,14 +139,23 @@ async function routeChat(c: AppContext, request: ChatRequest): Promise<Response>
     releaseInFlight(account);
 
     if (upstream.ok) {
-      if (request.stream) return sseResponse(upstream);
+      if (request.stream) {
+        await commitUsage(kv, account, promptTokens, 0);
+        await resetCircuit(kv, account);
+        return sseResponse(upstream);
+      }
 
-      const body = (await upstream.json()) as ChatResponse;
+      let body: ChatResponse;
+      try {
+        body = (await upstream.json()) as ChatResponse;
+      } catch {
+        lastError = { status: 502, body: "Invalid JSON response from upstream", account: account.accountId };
+        await recordFailure(kv, account);
+        continue;
+      }
       const usage = usageFromBody(body as { usage?: ChatResponse["usage"] });
       await commitUsage(kv, account, promptTokens, usage.completionTokens || estimateCompletion(body));
-
-      const rate = parseRateLimit(upstream.headers);
-      if (rate.retryAfter !== undefined) await resetCircuit(kv, account);
+      await resetCircuit(kv, account);
 
       if (isOpenAICompatible(account.provider)) {
         return Response.json(body, { status: 200 });
@@ -171,6 +185,10 @@ async function routeChat(c: AppContext, request: ChatRequest): Promise<Response>
       lastError = { status, body: rawBody, account: account.accountId, kind };
       continue;
     }
+    if (status === 400) {
+      lastError = { status, body: rawBody, account: account.accountId, kind };
+      break; // ordinary client 400 — do not cascade across the pool
+    }
     if (status >= 500) {
       await recordFailure(kv, account); // circuit breaker S(Ai)
       lastError = { status, body: rawBody, account: account.accountId, kind };
@@ -198,6 +216,9 @@ async function routeChat(c: AppContext, request: ChatRequest): Promise<Response>
     } else if (lastError.status === 429) {
       status = 429;
       type = "rate_limit_exceeded";
+    } else if (lastError.status === 400) {
+      status = 400;
+      type = "invalid_request_error";
     } else {
       status = 429;
       type = "upstream_error";

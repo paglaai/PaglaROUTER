@@ -79,4 +79,35 @@ describe("resolveRoutes", () => {
     expect(routes).toHaveLength(2);
     expect(routes.every((r) => r.priority === 4)).toBe(true);
   });
+
+  it("keeps all comma-separated accounts per provider in a cascade", () => {
+    const routes = resolveRoutes(
+      { model: "gemini-2.5-flash" } as never,
+      env({ GEMINI_API_KEY: "g1,g2", QWEN_API_KEY: "q1" }),
+    );
+    expect(routes.map((r) => `${r.accountId}:${r.model}:${r.priority}`)).toEqual([
+      "gemini#0:gemini-2.5-flash:0",
+      "gemini#1:gemini-2.5-flash:0",
+      "qwen#0:qwen-plus:1",
+    ]);
+  });
+
+  it("resolves cascade tiers whose model differs from provider defaultModel", () => {
+    const routes = resolveRoutes(
+      { model: "gemini-2.5-pro" } as never,
+      env({ GEMINI_API_KEY: "g1", OPENROUTER_API_KEY: "or1" }),
+    );
+    expect(routes.map((r) => `${r.provider}:${r.model}:${r.priority}`)).toEqual([
+      "gemini:gemini-2.5-pro:0",
+      "openrouter:openai/gpt-4o-mini:1",
+    ]);
+  });
+
+  it("does not crash on Object.prototype model names", () => {
+    const routes = resolveRoutes(
+      { model: "constructor" } as never,
+      env({ GEMINI_API_KEY: "g1" }),
+    );
+    expect(routes.map((r) => r.accountId)).toEqual(["gemini#0"]);
+  });
 });

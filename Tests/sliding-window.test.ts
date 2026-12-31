@@ -81,6 +81,16 @@ describe("evaluateAccount", () => {
     expect(state.rpmRemaining).toBe(9);
     expect(state.tpmRemaining).toBe(250_000 - 125);
   });
+
+  it("persists rpdUsed across consecutive requests in a rolling window", async () => {
+    const kv = makeKv() as unknown as KVNamespace;
+    const acc = account("rolling-rpd#0", { reset: "rolling", rpd: 100 });
+    await commitUsage(kv, acc, 10, 5);
+    await new Promise((r) => setTimeout(r, 10));
+    await commitUsage(kv, acc, 10, 5);
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.rpdRemaining).toBe(98);
+  });
 });
 
 describe("quarantine", () => {
@@ -122,16 +132,96 @@ describe("recordFailure / resetCircuit", () => {
     expect((await evaluateAccount(kv, acc, 10)).S).toBe(0);
   });
 
-  it("re-arms S via resetCircuit after a backoff", async () => {
+  it("re-arms S and clears failures via resetCircuit without quarantining", async () => {
     const kv = makeKv() as unknown as KVNamespace;
     const acc = account("rearm#0");
     for (let i = 0; i < 4; i++) await recordFailure(kv, acc);
     expect((await evaluateAccount(kv, acc, 10)).S).toBe(0);
     await resetCircuit(kv, acc);
-    // S is restored to 1 once out of the backoff window
-    const stored = JSON.parse(kv.store.get("state:rearm#0")!) as { quarantinedUntil: number };
-    const health = stored.quarantinedUntil;
-    expect(health).toBeGreaterThan(0);
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.S).toBe(1);
+    expect(state.H).toBe(1);
+    const stored = JSON.parse(kv.store.get("state:rearm#0")!) as {
+      failures: number;
+      S: number;
+      quarantinedUntil: number;
+      cooldownUntil: number;
+    };
+    expect(stored.failures).toBe(0);
+    expect(stored.S).toBe(1);
+    expect(stored.cooldownUntil).toBe(0);
+    expect(stored.quarantinedUntil).toBe(0);
+  });
+
+  it("allows half-open recovery once a tripped circuit backoff elapses", async () => {
+    const kv = makeKv() as unknown as KVNamespace;
+    const acc = account("halfopen#0");
+    for (let i = 0; i < 4; i++) await recordFailure(kv, acc);
+    expect((await evaluateAccount(kv, acc, 10)).S).toBe(0);
+    const raw = JSON.parse(kv.store.get("state:halfopen#0")!) as Record<string, number>;
+    expect(raw.cooldownUntil).toBeGreaterThan(Date.now());
+    expect(raw.quarantinedUntil).toBe(0);
+    kv.store.set("state:halfopen#0", JSON.stringify({ ...raw, cooldownUntil: Date.now() - 1000 }));
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.S).toBe(1);
+    expect(state.H).toBe(1);
+  });
+
+  it("preserves an active 429 quarantine when resetCircuit runs while S is 0", async () => {
+    const kv = makeKv() as unknown as KVNamespace;
+    const acc = account("quar-plus-trip#0");
+    await quarantine(kv, acc, 120);
+    for (let i = 0; i < 4; i++) await recordFailure(kv, acc);
+    const before = JSON.parse(kv.store.get("state:quar-plus-trip#0")!) as {
+      S: number;
+      quarantinedUntil: number;
+      cooldownUntil: number;
+    };
+    expect(before.S).toBe(0);
+    expect(before.quarantinedUntil).toBeGreaterThan(Date.now());
+    expect(before.cooldownUntil).toBeGreaterThan(Date.now());
+
+    await resetCircuit(kv, acc);
+
+    const after = JSON.parse(kv.store.get("state:quar-plus-trip#0")!) as {
+      failures: number;
+      S: number;
+      quarantinedUntil: number;
+      cooldownUntil: number;
+    };
+    expect(after.failures).toBe(0);
+    expect(after.S).toBe(1);
+    expect(after.cooldownUntil).toBe(0);
+    expect(after.quarantinedUntil).toBe(before.quarantinedUntil);
+
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.S).toBe(1);
+    expect(state.H).toBe(0);
+  });
+
+  it("keeps H at 0 after circuit cooldown elapses during an active 429 quarantine", async () => {
+    const kv = makeKv() as unknown as KVNamespace;
+    const acc = account("halfopen-quar#0");
+    for (let i = 0; i < 4; i++) await recordFailure(kv, acc);
+    await quarantine(kv, acc, 120);
+    const raw = JSON.parse(kv.store.get("state:halfopen-quar#0")!) as Record<string, number>;
+    kv.store.set("state:halfopen-quar#0", JSON.stringify({ ...raw, cooldownUntil: Date.now() - 1000 }));
+
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.S).toBe(1);
+    expect(state.H).toBe(0);
+  });
+
+  it("recovers legacy HealthState entries missing cooldownUntil once quarantinedUntil elapses", async () => {
+    const kv = makeKv() as unknown as KVNamespace;
+    const acc = account("legacy#0");
+    kv.store.set(
+      "state:legacy#0",
+      JSON.stringify({ H: 1, S: 0, failures: 4, quarantinedUntil: Date.now() - 1000, lastFailureAt: Date.now() - 40_000 }),
+    );
+    const state = await evaluateAccount(kv, acc, 10);
+    expect(state.S).toBe(1);
+    expect(state.H).toBe(1);
   });
 });
 

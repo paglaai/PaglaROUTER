@@ -1,4 +1,4 @@
-import type { Account, Quota, ResetZone } from "../config";
+import type { Account, Quota } from "../config";
 import type { AccountState } from "./weight";
 
 /**
@@ -20,15 +20,26 @@ export interface HealthState {
   S: number;
   failures: number;
   quarantinedUntil: number;
+  cooldownUntil: number;
   lastFailureAt: number;
 }
 
 const bucketKey = (acc: Account) => `quota:${acc.accountId}`;
 const healthKey = (acc: Account) => `state:${acc.accountId}`;
 
-const memCache = new Map<string, Bucket>();
+const memCaches = new WeakMap<KVNamespace, Map<string, Bucket>>();
+
+function cacheFor(kv: KVNamespace): Map<string, Bucket> {
+  let cache = memCaches.get(kv);
+  if (!cache) {
+    cache = new Map<string, Bucket>();
+    memCaches.set(kv, cache);
+  }
+  return cache;
+}
 
 const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Midnight (00:00) of `now`'s calendar day inside `timeZone`, expressed as an
@@ -80,7 +91,7 @@ export function dailyWindowStart(quota: Quota, now = Date.now()): number {
 }
 
 async function readRawBucket(kv: KVNamespace, acc: Account): Promise<Bucket> {
-  const cached = memCache.get(bucketKey(acc));
+  const cached = cacheFor(kv).get(bucketKey(acc));
   if (cached) return cached;
   try {
     const raw = await kv.get(bucketKey(acc));
@@ -91,29 +102,35 @@ async function readRawBucket(kv: KVNamespace, acc: Account): Promise<Bucket> {
   return freshBucket(acc);
 }
 
-function freshBucket(acc: Account): Bucket {
-  const now = Date.now();
+function freshBucket(acc: Account, now = Date.now()): Bucket {
   return {
     minuteStart: Math.floor(now / MINUTE_MS) * MINUTE_MS,
     rpmUsed: 0,
     tpmUsed: 0,
     rpdUsed: 0,
-    rpdWindowStart: dailyWindowStart(acc.quota, now),
+    rpdWindowStart: acc.quota.reset === "rolling" ? now : dailyWindowStart(acc.quota, now),
   };
 }
 
 function rollForward(bucket: Bucket, quota: Quota, now = Date.now()): Bucket {
-  const out = { ...bucket };
   const minute = Math.floor(now / MINUTE_MS) * MINUTE_MS;
+  let out: Bucket = bucket;
   if (minute !== bucket.minuteStart) {
-    out.minuteStart = minute;
-    out.rpmUsed = 0;
-    out.tpmUsed = 0;
+    out = { ...out, minuteStart: minute, rpmUsed: 0, tpmUsed: 0 };
   }
-  const dayStart = dailyWindowStart(quota, now);
-  if (dayStart > bucket.rpdWindowStart) {
-    out.rpdWindowStart = dayStart;
-    out.rpdUsed = 0;
+  if (quota.reset === "rolling") {
+    if (now - bucket.rpdWindowStart >= DAY_MS) {
+      out = out === bucket ? { ...out } : out;
+      out.rpdWindowStart = now;
+      out.rpdUsed = 0;
+    }
+  } else {
+    const dayStart = dailyWindowStart(quota, now);
+    if (dayStart > bucket.rpdWindowStart) {
+      out = out === bucket ? { ...out } : out;
+      out.rpdWindowStart = dayStart;
+      out.rpdUsed = 0;
+    }
   }
   return out;
 }
@@ -121,11 +138,24 @@ function rollForward(bucket: Bucket, quota: Quota, now = Date.now()): Bucket {
 async function readHealth(kv: KVNamespace, acc: Account): Promise<HealthState> {
   try {
     const raw = await kv.get(healthKey(acc));
-    if (raw) return JSON.parse(raw) as HealthState;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<HealthState>;
+      const S = parsed.S ?? 1;
+      const quarantinedUntil = parsed.quarantinedUntil ?? 0;
+      return {
+        H: parsed.H ?? 1,
+        S,
+        failures: parsed.failures ?? 0,
+        quarantinedUntil,
+        // Legacy records written before cooldownUntil reused quarantinedUntil for S=0 backoff.
+        cooldownUntil: parsed.cooldownUntil ?? (S === 0 ? quarantinedUntil : 0),
+        lastFailureAt: parsed.lastFailureAt ?? 0,
+      };
+    }
   } catch {
     /* fresh state */
   }
-  return { H: 1, S: 1, failures: 0, quarantinedUntil: 0, lastFailureAt: 0 };
+  return { H: 1, S: 1, failures: 0, quarantinedUntil: 0, cooldownUntil: 0, lastFailureAt: 0 };
 }
 
 /**
@@ -144,7 +174,7 @@ export async function evaluateAccount(
   ]);
 
   const fresh = rollForward(bucket, acc.quota, now);
-  if (fresh !== bucket) memCache.set(bucketKey(acc), fresh);
+  if (fresh !== bucket) cacheFor(kv).set(bucketKey(acc), fresh);
 
   const inWindow = fresh.minuteStart === Math.floor(now / MINUTE_MS) * MINUTE_MS;
   const rpmRemaining = inWindow ? Math.max(0, acc.quota.rpm - fresh.rpmUsed) : acc.quota.rpm;
@@ -153,8 +183,9 @@ export async function evaluateAccount(
 
   // The pending request must fit, or it's a zero-weight candidate.
   const fitsTpm = tpmRemaining >= tokenEstimate;
+  const cooldownElapsed = health.S === 0 && health.cooldownUntil > 0 && now >= health.cooldownUntil;
   const H = now < health.quarantinedUntil ? 0 : health.H;
-  const S = health.failures > 3 ? 0 : health.S;
+  const S = cooldownElapsed ? 1 : health.failures > 3 ? 0 : health.S;
 
   return {
     H,
@@ -184,7 +215,7 @@ export async function commitUsage(
     // tpd is tracked on rpdUsed slot's window; keep separate bucket-free.
   }
   fresh.rpdUsed += 1;
-  memCache.set(bucketKey(acc), fresh);
+  cacheFor(kv).set(bucketKey(acc), fresh);
   await kv.put(bucketKey(acc), JSON.stringify(fresh));
 }
 
@@ -209,20 +240,27 @@ export async function lockout(kv: KVNamespace, acc: Account): Promise<void> {
   await kv.put(healthKey(acc), JSON.stringify(health));
 }
 
-/** 5xx handling: increment circuit-breaker failures; trip S=0 after >3. */
+/** 5xx handling: increment circuit-breaker failures; trip S=0 with jittered backoff after >3. */
 export async function recordFailure(kv: KVNamespace, acc: Account): Promise<void> {
   const health = await readHealth(kv, acc);
+  const now = Date.now();
   health.failures += 1;
-  health.lastFailureAt = Date.now();
-  if (health.failures > 3) health.S = 0;
+  health.lastFailureAt = now;
+  if (health.failures > 3) {
+    health.S = 0;
+    const backoff = 30_000 + Math.floor(Math.random() * 30_000);
+    health.cooldownUntil = Math.max(health.cooldownUntil, now + backoff);
+  }
   await kv.put(healthKey(acc), JSON.stringify(health));
 }
 
-/** Exponential backoff on S after a circuit trip (jittered). */
+/** Clear circuit-breaker failures, cooldownUntil, and re-arm S=1 without touching 429 quarantines. */
 export async function resetCircuit(kv: KVNamespace, acc: Account): Promise<void> {
   const health = await readHealth(kv, acc);
-  const backoff = 30_000 + Math.floor(Math.random() * 30_000);
-  health.quarantinedUntil = Date.now() + backoff;
+  if (health.failures === 0 && health.S === 1 && health.cooldownUntil === 0) return;
+  health.failures = 0;
+  health.S = 1;
+  health.cooldownUntil = 0;
   await kv.put(healthKey(acc), JSON.stringify(health));
 }
 
